@@ -257,6 +257,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // --- Elements ---
     const loginContainer = document.getElementById("login-container");
+    const routerLoginContainer = document.getElementById("router-login-container");
     const appContainer = document.getElementById("app-container");
     const loginBtn = document.getElementById("login-btn");
     const logoutBtn = document.getElementById("logout-btn");
@@ -266,6 +267,19 @@ document.addEventListener("DOMContentLoaded", () => {
     const navLinks = document.querySelectorAll(".nav-links li");
     const viewSections = document.querySelectorAll(".view-section");
     const currentViewTitle = document.getElementById("current-view-title");
+
+    // --- MikroTik login elements ---
+    const mtHostInput = document.getElementById("mt-host");
+    const mtPortInput = document.getElementById("mt-port");
+    const mtUserInput = document.getElementById("mt-user");
+    const mtPassInput = document.getElementById("mt-pass");
+    const mtTlsInput = document.getElementById("mt-tls");
+    const mtConnectBtn = document.getElementById("mt-connect-btn");
+    const mtError = document.getElementById("mt-error");
+    const mtUseDefaultBtn = document.getElementById("mt-use-default-btn");
+    const mtBackBtn = document.getElementById("mt-back-btn");
+    const changeRouterBtn = document.getElementById("change-router-btn");
+    const sidebarRouterHost = document.getElementById("sidebar-router-host");
     
     // --- Initialization & State ---
     let dashboardInterval = null;
@@ -314,17 +328,101 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     });
 
+    // --- MikroTik connection helpers (second login step) ---
+    function showMikrotikError(message) {
+        if (!mtError) return;
+        mtError.textContent = message || "Gagal terhubung ke MikroTik.";
+        mtError.style.display = "block";
+    }
+
+    function setSidebarRouter(info) {
+        if (!sidebarRouterHost) return;
+        const host = (info && info.host) || "-";
+        const name = (info && info.name) || "";
+        sidebarRouterHost.textContent = (name && name !== host) ? `${name} (${host})` : host;
+        sidebarRouterHost.title = host;
+    }
+
+    function stopDashboardTimers() {
+        if (dashboardInterval) clearInterval(dashboardInterval);
+        if (trafficInterval) clearInterval(trafficInterval);
+        if (queueInterval) clearInterval(queueInterval);
+        dashboardInterval = null;
+        trafficInterval = null;
+        queueInterval = null;
+    }
+
+    function startDashboard() {
+        loginContainer.style.display = "none";
+        routerLoginContainer.style.display = "none";
+        appContainer.style.display = "flex";
+        initTrafficChart();
+        renderDashboard(); // Initial render
+        if (!dashboardInterval) dashboardInterval = setInterval(renderDashboard, 10000); // Auto-refresh every 10s
+        if (!trafficInterval) trafficInterval = setInterval(updateTrafficChart, 2000); // Traffic every 2s
+    }
+
+    function showRouterGate(status) {
+        stopDashboardTimers();
+        appContainer.style.display = "none";
+        loginContainer.style.display = "none";
+        routerLoginContainer.style.display = "flex";
+        if (mtError) mtError.style.display = "none";
+        if (mtUseDefaultBtn) {
+            mtUseDefaultBtn.style.display = (status && status.defaultAvailable) ? "block" : "none";
+        }
+        const lastHost = localStorage.getItem("netdash_mt_host");
+        if (mtHostInput && !mtHostInput.value && lastHost) mtHostInput.value = lastHost;
+        if (mtConnectBtn) {
+            mtConnectBtn.disabled = false;
+            mtConnectBtn.textContent = "Hubungkan ke MikroTik";
+        }
+        if (mtPassInput) mtPassInput.value = "";
+        setTimeout(() => { if (mtHostInput) mtHostInput.focus(); }, 60);
+    }
+
+    async function fetchMikrotikStatus() {
+        const token = localStorage.getItem("netdash_token");
+        const res = await fetch("/api/mikrotik/status", {
+            headers: token ? { "Authorization": `Bearer ${token}` } : {}
+        });
+        if (res.status === 401) return { unauthorized: true };
+        if (!res.ok) throw new Error("Status check failed");
+        return await res.json();
+    }
+
+    async function enterAppOrGate() {
+        let status = null;
+        try {
+            status = await fetchMikrotikStatus();
+        } catch (e) {
+            status = null;
+        }
+        if (status && status.unauthorized) {
+            logout();
+            return;
+        }
+        if (status && status.ready) {
+            if (status.mode === "custom") {
+                setSidebarRouter({ host: status.host, name: status.name });
+            } else {
+                const list = status.defaultRouters || [];
+                if (list.length === 1) setSidebarRouter({ host: list[0].host, name: list[0].name || "" });
+                else setSidebarRouter({ host: `${list.length} router (server)` });
+            }
+            startDashboard();
+        } else {
+            showRouterGate(status);
+        }
+    }
+
     // --- Restore Session on Startup ---
     function restoreSession() {
         const token = localStorage.getItem("netdash_token");
         if (token) {
             window.activeUser = "admin";
             loginContainer.style.display = "none";
-            appContainer.style.display = "flex";
-            initTrafficChart();
-            renderDashboard();
-            if (!dashboardInterval) dashboardInterval = setInterval(renderDashboard, 10000);
-            if (!trafficInterval) trafficInterval = setInterval(updateTrafficChart, 2000);
+            enterAppOrGate();
         }
     }
 
@@ -357,15 +455,11 @@ document.addEventListener("DOMContentLoaded", () => {
                 // Success
                 localStorage.setItem("netdash_token", data.token);
                 window.activeUser = user;
-                loginContainer.style.display = "none";
-                appContainer.style.display = "flex";
                 loginError.style.display = "none";
                 usernameInput.value = "";
                 passwordInput.value = "";
-                initTrafficChart();
-                renderDashboard(); // Initial render
-                if (!dashboardInterval) dashboardInterval = setInterval(renderDashboard, 10000); // Auto-refresh every 10s
-                if (!trafficInterval) trafficInterval = setInterval(updateTrafficChart, 2000); // Traffic every 2s
+                // Second step: connect to the MikroTik router
+                await enterAppOrGate();
             } else {
                 loginError.textContent = data.error || "Username atau password salah.";
                 loginError.style.display = "block";
@@ -380,18 +474,109 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     function logout() {
+        const token = localStorage.getItem("netdash_token");
+        if (token) {
+            fetch("/api/logout", {
+                method: "POST",
+                headers: { "Authorization": `Bearer ${token}` }
+            }).catch(() => {});
+        }
         localStorage.removeItem("netdash_token");
+        stopDashboardTimers();
+        if (routerLoginContainer) routerLoginContainer.style.display = "none";
         appContainer.style.display = "none";
         loginContainer.style.display = "flex";
-        if (dashboardInterval) clearInterval(dashboardInterval);
-        if (trafficInterval) clearInterval(trafficInterval);
-        if (queueInterval) clearInterval(queueInterval);
-        dashboardInterval = null;
-        trafficInterval = null;
-        queueInterval = null;
         window.activeUser = null;
     }
     window.logout = logout;
+
+    // --- MikroTik login handlers ---
+    async function connectMikrotik(useDefault) {
+        if (mtError) mtError.style.display = "none";
+        if (mtConnectBtn) {
+            mtConnectBtn.disabled = true;
+            mtConnectBtn.textContent = "Menghubungkan...";
+        }
+        try {
+            let payload;
+            if (useDefault) {
+                payload = { useDefault: true };
+            } else {
+                const host = mtHostInput ? mtHostInput.value.trim() : "";
+                const port = (mtPortInput && mtPortInput.value.trim()) || (mtTlsInput && mtTlsInput.checked ? "8729" : "8728");
+                const user = mtUserInput ? mtUserInput.value.trim() : "";
+                const password = mtPassInput ? mtPassInput.value : "";
+
+                if (!host || !user || !password) {
+                    showMikrotikError("IP Address, username, dan password MikroTik wajib diisi.");
+                    return;
+                }
+                payload = { host, port, user, password, tls: !!(mtTlsInput && mtTlsInput.checked) };
+            }
+
+            const res = await secureFetch("/api/mikrotik/connect", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+
+            if (res.ok && data.success) {
+                if (data.mode === "default") {
+                    const list = data.routers || [];
+                    if (list.length === 1) setSidebarRouter({ host: list[0].host, name: list[0].name || "" });
+                    else setSidebarRouter({ host: `${list.length} router (server)` });
+                } else {
+                    localStorage.setItem("netdash_mt_host", data.host);
+                    setSidebarRouter({ host: data.host, name: data.name || "" });
+                }
+                if (mtPassInput) mtPassInput.value = "";
+                startDashboard();
+            } else {
+                showMikrotikError(data.error || "Gagal terhubung ke MikroTik.");
+            }
+        } catch (e) {
+            if (!(e && e.message && e.message.includes("Sesi expired"))) {
+                showMikrotikError("Koneksi ke server dashboard gagal.");
+            }
+        } finally {
+            if (mtConnectBtn) {
+                mtConnectBtn.disabled = false;
+                mtConnectBtn.textContent = "Hubungkan ke MikroTik";
+            }
+        }
+    }
+
+    if (mtConnectBtn) mtConnectBtn.addEventListener("click", () => connectMikrotik(false));
+    [mtHostInput, mtPortInput, mtUserInput, mtPassInput].forEach(inp => {
+        if (!inp) return;
+        inp.addEventListener("keypress", (e) => {
+            if (e.key === "Enter") connectMikrotik(false);
+        });
+    });
+    if (mtTlsInput) {
+        mtTlsInput.addEventListener("change", () => {
+            if (!mtPortInput) return;
+            const v = mtPortInput.value.trim();
+            if (mtTlsInput.checked && (v === "8728" || v === "")) mtPortInput.value = "8729";
+            if (!mtTlsInput.checked && v === "8729") mtPortInput.value = "8728";
+        });
+    }
+    if (mtUseDefaultBtn) mtUseDefaultBtn.addEventListener("click", () => connectMikrotik(true));
+    if (mtBackBtn) mtBackBtn.addEventListener("click", () => logout());
+    if (changeRouterBtn) {
+        changeRouterBtn.addEventListener("click", async () => {
+            try {
+                await secureFetch("/api/mikrotik/disconnect", { method: "POST" });
+            } catch (e) {
+                if (e && e.message && e.message.includes("Sesi expired")) return;
+            }
+            let status = null;
+            try { status = await fetchMikrotikStatus(); } catch (e) { status = null; }
+            if (status && status.unauthorized) { logout(); return; }
+            showRouterGate(status);
+        });
+    }
 
     loginBtn.addEventListener("click", login);
     passwordInput.addEventListener("keypress", (e) => {

@@ -56,11 +56,20 @@ app.use(express.static(__dirname));
 const crypto = require('crypto');
 const activeSessions = new Map();
 
+// Close the MikroTik socket bound to a dashboard session (if any)
+function closeSessionRouter(session) {
+    if (session && session.mikrotik && session.mikrotik.client) {
+        try { session.mikrotik.client.close(); } catch (e) {}
+    }
+    if (session) session.mikrotik = null;
+}
+
 // Helper to clean up expired sessions
 setInterval(() => {
     const now = Date.now();
     for (const [token, session] of activeSessions.entries()) {
         if (session.expiresAt < now) {
+            closeSessionRouter(session);
             activeSessions.delete(token);
         }
     }
@@ -119,6 +128,8 @@ function authMiddleware(req, res, next) {
     }
     // Refresh expiration
     session.expiresAt = Date.now() + 2 * 60 * 60 * 1000;
+    req.session = session;
+    req.authToken = token;
     next();
 }
 
@@ -186,7 +197,7 @@ app.post('/api/users/change-password', (req, res) => {
             const keyBuffer = Buffer.from(key, 'hex');
             
             if (!crypto.timingSafeEqual(hashedBuffer, keyBuffer)) {
-                return res.status(401).json({ success: false, error: "Password lama salah" });
+                return res.status(400).json({ success: false, error: "Password lama salah" });
             }
             
             const newSalt = crypto.randomBytes(16).toString('hex');
@@ -205,6 +216,137 @@ app.post('/api/users/change-password', (req, res) => {
 
 app.get('/', (req, res) => {
     res.sendFile(path.join(__dirname, 'index.html'));
+});
+
+// Routers visible to this request: the MikroTik the user logged into, or the
+// routers configured in .env when the user chose that mode.
+function getClients(req) {
+    const session = req.session;
+    if (session && session.mikrotik) return [session.mikrotik];
+    return clients;
+}
+
+function withTimeout(promise, ms, message) {
+    let timer;
+    const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message || 'Timed out')), ms);
+    });
+    return Promise.race([Promise.resolve(promise), timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
+// --- Per-session MikroTik login (second step after dashboard login) ---
+app.get('/api/mikrotik/status', (req, res) => {
+    const session = req.session;
+    const mt = session.mikrotik;
+    const mode = mt ? 'custom' : (session.mikrotikMode || null);
+    res.json({
+        ready: !!mt || mode === 'default',
+        mode: mode,
+        host: mt ? mt.host : null,
+        port: mt ? mt.port : null,
+        name: mt ? (mt.identityName || `Router ${mt.host}`) : null,
+        defaultAvailable: clients.length > 0,
+        defaultRouters: clients.map(c => ({ host: c.host, name: c.mockName || null }))
+    });
+});
+
+app.post('/api/mikrotik/connect', async (req, res) => {
+    const session = req.session;
+    const body = req.body || {};
+
+    // Option: use the routers already configured in .env
+    if (body.useDefault === true || body.useDefault === 'true') {
+        closeSessionRouter(session);
+        session.mikrotikMode = 'default';
+        return res.json({
+            success: true,
+            mode: 'default',
+            name: clients.length === 1 ? clients[0].host : `${clients.length} router`,
+            routers: clients.map(c => ({ host: c.host, name: c.mockName || null }))
+        });
+    }
+
+    const host = typeof body.host === 'string' ? body.host.trim() : '';
+    const user = typeof body.user === 'string' ? body.user.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const useTls = body.tls === true || body.tls === 'true' || body.tls === 'on';
+
+    if (!host || !user || !password) {
+        return res.status(400).json({ success: false, error: "IP Address, username, dan password MikroTik wajib diisi." });
+    }
+    if (!/^[a-zA-Z0-9.\-]+$/.test(host) || host.length > 253 || host.startsWith('-')) {
+        return res.status(400).json({ success: false, error: "Format IP Address / host tidak valid." });
+    }
+    let port = parseInt(body.port, 10);
+    if (!port) port = useTls ? 8729 : 8728;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return res.status(400).json({ success: false, error: "Port API tidak valid (1-65535)." });
+    }
+
+    // Replace any previous MikroTik connection of this session
+    closeSessionRouter(session);
+    session.mikrotikMode = null;
+
+    const client = new RouterOSAPI({
+        host,
+        user,
+        password,
+        port,
+        timeout: 8,
+        ...(useTls ? { tls: { rejectUnauthorized: false } } : {})
+    });
+    client.on('error', () => { client.connected = false; });
+
+    let identity = `Router ${host}`;
+    let model = null;
+    try {
+        await withTimeout(client.connect(), 8000, 'Connection timed out');
+        const iden = await withTimeout(client.write('/system/identity/print'), 5000, 'Timed out');
+        if (iden && iden[0] && iden[0].name) identity = iden[0].name;
+        const resource = await withTimeout(client.write('/system/resource/print'), 5000, 'Timed out').catch(() => null);
+        if (resource && resource[0]) model = resource[0]['board-name'] || null;
+    } catch (err) {
+        try { client.close(); } catch (e) {}
+        const msg = String((err && err.message) || err || 'Unknown error');
+        if (/not logged in|invalid user|invalid password|username or password is invalid|authentication|CANTLOGIN/i.test(msg)) {
+            return res.status(400).json({ success: false, error: "Login MikroTik gagal: username atau password salah." });
+        }
+        if (/timed out|timeout|ETIMEDOUT/i.test(msg)) {
+            return res.status(504).json({ success: false, error: `Tidak dapat terhubung ke ${host}:${port} (timeout). Pastikan IP dan port benar, service API aktif, dan router bisa dijangkau dari komputer ini.` });
+        }
+        if (/ECONNREFUSED|refused/i.test(msg)) {
+            return res.status(502).json({ success: false, error: `Koneksi ditolak oleh ${host}:${port}. Pastikan service API MikroTik aktif di port tersebut (IP > Services > api / api-ssl).` });
+        }
+        if (/ENOTFOUND|EHOSTUNREACH|ENETUNREACH/i.test(msg)) {
+            return res.status(502).json({ success: false, error: `Host ${host} tidak dapat dijangkau.` });
+        }
+        return res.status(502).json({ success: false, error: `Gagal terhubung ke MikroTik: ${msg}` });
+    }
+
+    session.mikrotik = {
+        id: 'session',
+        host,
+        port,
+        user,
+        password,
+        tls: useTls,
+        client,
+        identityName: identity
+    };
+    session.mikrotikMode = 'custom';
+    res.json({ success: true, mode: 'custom', host, port, name: identity, model });
+});
+
+app.post('/api/mikrotik/disconnect', (req, res) => {
+    closeSessionRouter(req.session);
+    req.session.mikrotikMode = null;
+    res.json({ success: true });
+});
+
+app.post('/api/logout', (req, res) => {
+    closeSessionRouter(req.session);
+    activeSessions.delete(req.authToken);
+    res.json({ success: true });
 });
 
 // Setup multiple clients
@@ -505,6 +647,7 @@ async function runCommandOnClient(clientObj, command, customTimeout = 5000) {
         return await executeWithTimeout(() => clientObj.client.write(command), customTimeout);
     } catch (err) {
         if (err && err.message === "SKIP_LOGS") return null; // Silent skip
+        if (err && String(err.message || err) === "ALRDYCONNECTING") return null; // Silent skip
         
         const msg = err ? String(err.message || err) : "Unknown error";
         if (msg === "Error: Timed out" || msg === "Timed out") {
@@ -566,7 +709,7 @@ async function getWanInterface(c) {
 
 app.get('/api/dashboard', async (req, res) => {
     try {
-        const promises = clients.map(async (c) => {
+        const promises = getClients(req).map(async (c) => {
             const resource = await runCommandOnClient(c, '/system/resource/print');
             
             if (!resource) {
@@ -615,7 +758,7 @@ app.get('/api/dashboard', async (req, res) => {
 
 app.get('/api/traffic', async (req, res) => {
     try {
-        const promises = clients.map(async (c) => {
+        const promises = getClients(req).map(async (c) => {
             const iface = await getWanInterface(c);
             let rx = 0, tx = 0;
             try {
@@ -643,7 +786,7 @@ app.get('/api/traffic', async (req, res) => {
 
 app.get('/api/logs', async (req, res) => {
     try {
-        const promises = clients.map(async (c) => {
+        const promises = getClients(req).map(async (c) => {
             // We only need the last 50 logs to avoid huge payloads
             const logs = await runCommandOnClient(c, '/log/print');
             if (!logs) {
@@ -679,7 +822,7 @@ app.get('/api/logs', async (req, res) => {
 
 app.get('/api/ips', async (req, res) => {
     try {
-        const promises = clients.map(async (c) => {
+        const promises = getClients(req).map(async (c) => {
             const arp = await runCommandOnClient(c, '/ip/arp/print');
             if (!arp) return null;
 
@@ -707,7 +850,7 @@ app.get('/api/ips', async (req, res) => {
 
 app.get('/api/firewalls', async (req, res) => {
     try {
-        const promises = clients.map(async (c) => {
+        const promises = getClients(req).map(async (c) => {
             const filters = await runCommandOnClient(c, '/ip/firewall/filter/print');
             if (!filters) return null;
 
@@ -744,7 +887,7 @@ app.post('/api/firewall/toggle', async (req, res) => {
     // Command Injection Protection: ensure id is a valid RouterOS identifier format (*1, *A, etc) or alphanumeric
     if (!/^\*?[A-Za-z0-9]+$/.test(id)) return res.status(400).json({ error: "Invalid ID format" });
 
-    const clientObj = clients.find(c => c.host === host);
+    const clientObj = getClients(req).find(c => c.host === host);
     if (!clientObj) return res.status(404).json({ error: "Router not found" });
 
     try {
@@ -758,7 +901,7 @@ app.post('/api/firewall/toggle', async (req, res) => {
 
 app.get('/api/queue', async (req, res) => {
     try {
-        const promises = clients.map(async (c) => {
+        const promises = getClients(req).map(async (c) => {
             const queues = await runCommandOnClient(c, '/queue/simple/print');
             if (!queues) return null;
 
@@ -802,7 +945,7 @@ app.post('/api/queue/toggle', async (req, res) => {
     // Command Injection Protection: ensure id is a valid RouterOS identifier format (*1, *A, etc) or alphanumeric
     if (!/^\*?[A-Za-z0-9]+$/.test(id)) return res.status(400).json({ error: "Invalid ID format" });
 
-    const clientObj = clients.find(c => c.host === host);
+    const clientObj = getClients(req).find(c => c.host === host);
     if (!clientObj) return res.status(404).json({ error: "Router not found" });
 
     try {
@@ -819,7 +962,7 @@ app.post('/api/queue-traffic', async (req, res) => {
     const { host, queueName } = req.body;
     if (!host || !queueName) return res.status(400).json({ error: "Host and queueName are required" });
 
-    const clientObj = clients.find(c => c.host === host);
+    const clientObj = getClients(req).find(c => c.host === host);
     if (!clientObj) return res.status(404).json({ error: "Router not found" });
 
     try {
@@ -842,7 +985,8 @@ app.post('/api/ping', async (req, res) => {
     if (!target) return res.status(400).json({ error: "Target IP is required" });
 
     try {
-        let targetClients = host === 'all' ? clients : clients.filter(c => c.host === host);
+        const reqClients = getClients(req);
+        let targetClients = host === 'all' ? reqClients : reqClients.filter(c => c.host === host);
         if (targetClients.length === 0) return res.status(404).json({ error: "Router not found" });
 
         const promises = targetClients.map(async (c) => {
@@ -868,13 +1012,13 @@ app.post('/api/speedtest', async (req, res) => {
     if (!host) return res.status(400).json({ success: false, error: "Host is required" });
 
     try {
-        let c = clients.find(client => client.host === host);
+        let c = getClients(req).find(client => client.host === host);
         if (!c) return res.status(404).json({ success: false, error: "Router not found" });
 
         let result;
         if (targetIp) {
             // Find target credentials if it's one of our known routers
-            let targetClient = clients.find(cl => cl.host === targetIp);
+            let targetClient = getClients(req).find(cl => cl.host === targetIp);
             let cmd = ['/tool/bandwidth-test', `=address=${targetIp}`, '=duration=10s', '=direction=both', '=protocol=tcp'];
             
             if (targetClient && targetClient.user) {
@@ -961,7 +1105,7 @@ function getIPGeo(ip) {
 
 app.get('/api/gps', async (req, res) => {
     try {
-        const promises = clients.map(async (c) => {
+        const promises = getClients(req).map(async (c) => {
             let lat = "none";
             let lng = "none";
             let valid = "false";
@@ -998,7 +1142,7 @@ app.post('/api/restart', async (req, res) => {
     const { host } = req.body;
     if (!host) return res.status(400).json({ error: "Host is required" });
 
-    const clientObj = clients.find(c => c.host === host);
+    const clientObj = getClients(req).find(c => c.host === host);
     if (!clientObj) return res.status(404).json({ error: "Router not found" });
 
     try {
@@ -1018,7 +1162,13 @@ app.post('/api/restart', async (req, res) => {
 // --- Background Reports Poller ---
 setInterval(async () => {
     const timestamp = Date.now();
-    for (const c of clients) {
+    const pollTargets = [...clients];
+    for (const session of activeSessions.values()) {
+        if (session.mikrotik && !pollTargets.includes(session.mikrotik)) {
+            pollTargets.push(session.mikrotik);
+        }
+    }
+    for (const c of pollTargets) {
         try {
             const iface = await getWanInterface(c);
             let rx = 0; let tx = 0;
@@ -1060,6 +1210,14 @@ app.get('/api/reports', (req, res) => {
         groupMinutes = 60 * 24; 
     }
 
+    const hostList = getClients(req).map(c => c.host);
+    let hostFilterSql = '';
+    let hostParams = [];
+    if (hostList.length > 0) {
+        hostFilterSql = ` AND host IN (${hostList.map(() => '?').join(',')})`;
+        hostParams = hostList;
+    }
+
     const sql = `
         SELECT 
             host, 
@@ -1070,12 +1228,12 @@ app.get('/api/reports', (req, res) => {
             SUM(CASE WHEN status != 'Online' THEN 1 ELSE 0 END) as offline_count,
             COUNT(*) as count
         FROM router_metrics
-        WHERE timestamp >= ?
+        WHERE timestamp >= ?${hostFilterSql}
         GROUP BY host, time_bucket
         ORDER BY time_bucket ASC
     `;
 
-    db.all(sql, [groupMinutes, groupMinutes, timeLimit], (err, rows) => {
+    db.all(sql, [groupMinutes, groupMinutes, timeLimit, ...hostParams], (err, rows) => {
         if (err) return res.status(500).json({ error: err.message });
         res.json(rows);
     });
