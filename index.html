@@ -43,12 +43,8 @@
         </div>
     </div>
 
-    <!-- MikroTik Login Screen (second step after dashboard login) -->
-    <div id="router-login-container" style="display: none;">
-        <!-- Abstract Decorative Glows -->
-        <div class="login-glow glow-1"></div>
-        <div class="login-glow glow-2"></div>
-
+    <!-- MikroTik Login Modal (shown on top of the dashboard after dashboard login) -->
+    <div id="router-login-container">
         <div class="glass login-card">
             <div style="text-align: center; margin-bottom: 4px;">
                 <div style="width: 56px; height: 56px; background: linear-gradient(135deg, #34d399, var(--primary-color)); border-radius: 16px; margin: 0 auto 16px auto; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 14px rgba(52, 211, 153, 0.35);">
@@ -86,6 +82,7 @@
             <p id="mt-error" class="mt-error" style="display: none;">Gagal terhubung ke MikroTik.</p>
             <button id="mt-use-default-btn" class="mt-link-btn" style="display: none;">Gunakan router yang tersimpan di server</button>
             <button id="mt-back-btn" class="mt-link-btn">← Kembali ke halaman login</button>
+            <button id="mt-close-btn" class="mt-close-btn" title="Tutup" aria-label="Tutup">×</button>
         </div>
     </div>
 

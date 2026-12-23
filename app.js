@@ -278,6 +278,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const mtError = document.getElementById("mt-error");
     const mtUseDefaultBtn = document.getElementById("mt-use-default-btn");
     const mtBackBtn = document.getElementById("mt-back-btn");
+    const mtCloseBtn = document.getElementById("mt-close-btn");
     const changeRouterBtn = document.getElementById("change-router-btn");
     const sidebarRouterHost = document.getElementById("sidebar-router-host");
     
@@ -341,6 +342,8 @@ document.addEventListener("DOMContentLoaded", () => {
         const name = (info && info.name) || "";
         sidebarRouterHost.textContent = (name && name !== host) ? `${name} (${host})` : host;
         sidebarRouterHost.title = host;
+        const box = document.getElementById("sidebar-router");
+        if (box) box.classList.remove("disconnected");
     }
 
     function stopDashboardTimers() {
@@ -364,9 +367,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
     function showRouterGate(status) {
         stopDashboardTimers();
-        appContainer.style.display = "none";
         loginContainer.style.display = "none";
+        // Dashboard shows first; the MikroTik login is a modal on top of it
+        appContainer.style.display = "flex";
         routerLoginContainer.style.display = "flex";
+        if (sidebarRouterHost) {
+            sidebarRouterHost.textContent = "Belum terhubung";
+            sidebarRouterHost.title = "";
+        }
+        const box = document.getElementById("sidebar-router");
+        if (box) box.classList.add("disconnected");
         if (mtError) mtError.style.display = "none";
         if (mtUseDefaultBtn) {
             mtUseDefaultBtn.style.display = (status && status.defaultAvailable) ? "block" : "none";
@@ -563,6 +573,7 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
     if (mtUseDefaultBtn) mtUseDefaultBtn.addEventListener("click", () => connectMikrotik(true));
+    if (mtCloseBtn) mtCloseBtn.addEventListener("click", () => connectMikrotik(true));
     if (mtBackBtn) mtBackBtn.addEventListener("click", () => logout());
     if (changeRouterBtn) {
         changeRouterBtn.addEventListener("click", async () => {

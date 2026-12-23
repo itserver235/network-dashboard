@@ -307,20 +307,34 @@ app.post('/api/mikrotik/connect', async (req, res) => {
         if (resource && resource[0]) model = resource[0]['board-name'] || null;
     } catch (err) {
         try { client.close(); } catch (e) {}
-        const msg = String((err && err.message) || err || 'Unknown error');
-        if (/not logged in|invalid user|invalid password|username or password is invalid|authentication|CANTLOGIN/i.test(msg)) {
+        // node-routeros wraps socket errors in RosException with an empty message and
+        // a numeric `errno` (libuv code on Windows, e.g. -4078 = ECONNREFUSED), so
+        // resolve the symbolic name before classifying the failure.
+        const rawMessage = String((err && err.message) || '');
+        let code = (err && err.code) || '';
+        if (!code && err && typeof err.errno === 'string') code = err.errno;
+        if (!code && err && typeof err.errno === 'number') {
+            try {
+                code = require('util').getSystemErrorName(err.errno) || String(err.errno);
+            } catch (e) {
+                code = String(err.errno);
+            }
+        }
+        const msg = `${rawMessage} ${code}`.trim();
+        if (/CANTLOGIN|not logged in|invalid user|invalid password|username or password is invalid|authentication/i.test(msg)) {
             return res.status(400).json({ success: false, error: "Login MikroTik gagal: username atau password salah." });
         }
-        if (/timed out|timeout|ETIMEDOUT/i.test(msg)) {
+        if (/ETIMEDOUT|SOCKTMOUT|timed out|timeout/i.test(msg)) {
             return res.status(504).json({ success: false, error: `Tidak dapat terhubung ke ${host}:${port} (timeout). Pastikan IP dan port benar, service API aktif, dan router bisa dijangkau dari komputer ini.` });
         }
         if (/ECONNREFUSED|refused/i.test(msg)) {
             return res.status(502).json({ success: false, error: `Koneksi ditolak oleh ${host}:${port}. Pastikan service API MikroTik aktif di port tersebut (IP > Services > api / api-ssl).` });
         }
-        if (/ENOTFOUND|EHOSTUNREACH|ENETUNREACH/i.test(msg)) {
+        if (/ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EHOSTDOWN|ENETDOWN|EAI_AGAIN/i.test(msg)) {
             return res.status(502).json({ success: false, error: `Host ${host} tidak dapat dijangkau.` });
         }
-        return res.status(502).json({ success: false, error: `Gagal terhubung ke MikroTik: ${msg}` });
+        const detail = (rawMessage && rawMessage !== 'RosException') ? rawMessage : (code || String((err && err.errno) || 'unknown error'));
+        return res.status(502).json({ success: false, error: `Gagal terhubung ke MikroTik: ${detail}` });
     }
 
     session.mikrotik = {
